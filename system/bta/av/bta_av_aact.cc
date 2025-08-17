@@ -81,6 +81,7 @@
 #include "stack/include/l2cap_interface.h"
 #include "stack/include/l2cap_types.h"
 #include "stack/include/sdpdefs.h"
+#include "stack/include/l2cap_av_interface.h"
 
 using namespace bluetooth;
 
@@ -3083,7 +3084,12 @@ static void offload_vendor_callback(tBTM_VSC_CMPL* param) {
     switch (sub_opcode) {
       case VS_HCI_A2DP_OFFLOAD_STOP:
       case VS_HCI_A2DP_OFFLOAD_STOP_V2:
-        log::debug("VS_HCI_STOP_A2DP_MEDIA successful");
+        log::verbose("VS_HCI_STOP_A2DP_MEDIA successful");
+        l2c_link_set_br_coex_buf_cap(0, base::BindOnce([](bool success) {
+          if (!success) {
+            log::error("failed resetting coex buffer cap");
+          }
+        }));
         break;
       case VS_HCI_A2DP_OFFLOAD_START:
       case VS_HCI_A2DP_OFFLOAD_START_V2:
@@ -3102,6 +3108,16 @@ static void offload_vendor_callback(tBTM_VSC_CMPL* param) {
   } else {
     log::error("Offload failed for subopcode= {}, offload_start_pending_hndl={}", sub_opcode,
                bta_av_cb.offload_start_pending_hndl);
+    if (sub_opcode == VS_HCI_A2DP_OFFLOAD_ENABLE_COEX) {
+      return;
+    }
+    if (sub_opcode == VS_HCI_A2DP_OFFLOAD_STOP || sub_opcode == VS_HCI_A2DP_OFFLOAD_STOP_V2) {
+      l2c_link_set_br_coex_buf_cap(0, base::BindOnce([](bool success) {
+        if (!success) {
+          log::error("failed resetting coex buffer cap");
+        }
+      }));
+    }
     if (com_android_bluetooth_flags_a2dp_ack_start_failure_during_suspend()) {
       if (sub_opcode == VS_HCI_A2DP_OFFLOAD_START || sub_opcode == VS_HCI_A2DP_OFFLOAD_START_V2 ||
           (sub_opcode == 0 && bta_av_cb.offload_start_pending_hndl != BTA_AV_INVALID_HANDLE)) {
@@ -3118,9 +3134,24 @@ static void offload_vendor_callback(tBTM_VSC_CMPL* param) {
   }
 }
 
+/*
+ * How many ACL buffers should be reserved for A2DP offload
+ * Recommend ~30–40% of total controller ACL buffers (e.g. 8 total -> 2–3).
+ */
+#define COEX_BUFFER_COUNT_MIN 0
+#define COEX_BUFFER_COUNT_MAX 10
+#define COEX_BUFFER_COUNT_DEFAULT 5
+static uint16_t bta_av_get_coex_buffer_count() {
+  int val = osi_property_get_int32(
+      "persist.bluetooth.a2dp_offload.coex_buf_count",
+      COEX_BUFFER_COUNT_DEFAULT);
+  val = std::clamp(val, COEX_BUFFER_COUNT_MIN, COEX_BUFFER_COUNT_MAX);
+  return static_cast<uint16_t>(val);
+}
+
 static void bta_av_vendor_offload_start(tBTA_AV_SCB* p_scb, tBT_A2DP_OFFLOAD* offload_start) {
-  uint8_t param[sizeof(tBT_A2DP_OFFLOAD)];
-  log::debug("");
+  uint8_t* param = reinterpret_cast<uint8_t*>(osi_malloc(sizeof(tBT_A2DP_OFFLOAD)));
+  log::verbose("");
 
   uint8_t* p_param = param;
   *p_param++ = VS_HCI_A2DP_OFFLOAD_START;
@@ -3145,8 +3176,21 @@ static void bta_av_vendor_offload_start(tBTA_AV_SCB* p_scb, tBT_A2DP_OFFLOAD* of
           offload_start->codec_type, offload_start->sample_rate, offload_start->bits_per_sample,
           offload_start->ch_mode, offload_start->encoded_audio_bitrate, offload_start->acl_hdl,
           offload_start->l2c_rcid, offload_start->mtu);
-  get_btm_client_interface().vendor.BTM_VendorSpecificCommand(HCI_CONTROLLER_A2DP, p_param - param,
-                                                              param, offload_vendor_callback);
+  uint16_t coex_buf_count = bta_av_get_coex_buffer_count();
+  l2c_link_set_br_coex_buf_cap(coex_buf_count, base::BindOnce([](uint8_t* param, uint8_t* p_param,
+                                                                 uint16_t coex_buf_count, bool success) {
+    if (!success) {
+      log::error("failed setting coex buffer cap");
+    }
+    if (osi_property_get_bool("persist.bluetooth.a2dp_offload.mtk_coex", false)) {
+      uint8_t mtk_param[] = {VS_HCI_A2DP_OFFLOAD_ENABLE_COEX, static_cast<uint8_t>(coex_buf_count)};
+      get_btm_client_interface().vendor.BTM_VendorSpecificCommand(HCI_CONTROLLER_A2DP, sizeof(mtk_param),
+                                                                  mtk_param, offload_vendor_callback);
+    }
+    get_btm_client_interface().vendor.BTM_VendorSpecificCommand(HCI_CONTROLLER_A2DP, p_param - param,
+                                                                param, offload_vendor_callback);
+    osi_free(param);
+  }, param, p_param, coex_buf_count));
 }
 
 static void bta_av_vendor_offload_start_v2(tBTA_AV_SCB* p_scb, A2dpCodecConfigExt* offload_codec) {
